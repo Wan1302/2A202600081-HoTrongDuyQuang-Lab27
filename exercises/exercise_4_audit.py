@@ -56,14 +56,8 @@ AGENT_ID = "pr-review-agent@v0.1"
 
 
 async def audit(state, entry: AuditEntry) -> None:
-    """Write one structured AuditEntry row to the `audit_events` table.
-
-    `thread_id` and `pr_url` are taken from `state` so callers only build
-    the entry itself.
-    """
-    # TODO: call write_audit_event(thread_id=state["thread_id"],
-    #                              pr_url=state["pr_url"], entry=entry)
-    raise NotImplementedError("Implement the audit() body — one call to write_audit_event")
+    """Write one structured AuditEntry row to the `audit_events` table."""
+    await write_audit_event(thread_id=state["thread_id"], pr_url=state["pr_url"], entry=entry)
 
 
 # ─── Reference example — read this carefully ───────────────────────────────
@@ -73,12 +67,6 @@ async def node_fetch_pr(state):
     with console.status("[dim]Fetching PR from GitHub...[/dim]"):
         pr = fetch_pr(state["pr_url"])
     console.print(f"  [green]✓[/green] {len(pr.files_changed)} files, head {pr.head_sha[:7]}")
-    # We've only fetched the diff, not analyzed it. So:
-    #   - confidence is unknown → 0.0
-    #   - risk_level can't be derived from confidence yet → "med" as neutral default
-    #   - decision is "pending" — nothing has been decided
-    #   - reviewer_id is None — no human is involved at this stage
-    #   - reason is a short human-readable summary of what happened
     await audit(state, AuditEntry(
         agent_id=AGENT_ID,
         action="fetch_pr",
@@ -103,11 +91,29 @@ async def node_analyze(state):
     llm = get_llm().with_structured_output(PRAnalysis)
     with console.status("[dim]LLM reviewing the diff...[/dim]"):
         a: PRAnalysis = await llm.ainvoke([
-            {"role": "system", "content": "Senior reviewer. Structured output."},
+            {"role": "system", "content": (
+                "You are a senior code reviewer. "
+                "The `confidence` field is your confidence that this PR is safe to merge AS-IS, from 0.0 to 1.0. "
+                "Anchors: >0.85 trivial change (typo, doc, one-liner, fully tested); "
+                "0.60–0.85 needs a human eye (schema changes, missing edge cases, unclear migration); "
+                "<0.60 serious concerns (SQL injection, weak crypto like MD5, plaintext secrets, "
+                "missing auth, hardcoded credentials, no tests for new behaviour). "
+                "Score relative to the risk you observe — do not anchor to a fixed number. "
+                "If confidence < 0.60, populate escalation_questions with 2–4 specific, "
+                "context-rich questions referencing the exact file and section in the diff."
+            )},
             {"role": "user", "content": f"Title: {state['pr_title']}\nDiff:\n{state['pr_diff']}"},
         ])
     console.print(f"  [green]✓[/green] confidence={a.confidence:.0%}, {len(a.comments)} comment(s)")
-    # TODO: build and emit an AuditEntry for this step. Use the LLM's output `a`.
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="analyze",
+        confidence=a.confidence,
+        risk_level=risk_level_for(a.confidence),
+        decision="pending",
+        reason=a.confidence_reasoning,
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
     return {"analysis": a}
 
 
@@ -122,7 +128,15 @@ async def node_route(state):
     else:
         decision = "human_approval"
     console.print(f"  [green]✓[/green] decision=[bold]{decision}[/bold] (confidence={c:.0%})")
-    # TODO: emit an AuditEntry — this is the first row where `decision` is real.
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="route",
+        confidence=c,
+        risk_level=risk_level_for(c),
+        decision=decision,
+        reason=None,
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
     return {"decision": decision}
 
 
@@ -130,7 +144,16 @@ async def node_human_approval(state):
     t0 = time.monotonic()
     a = state["analysis"]
 
-    # TODO #1 — audit BEFORE the interrupt. No human has responded yet.
+    # Audit BEFORE the interrupt — reviewer hasn't responded yet
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="human_approval",
+        confidence=a.confidence,
+        risk_level=risk_level_for(a.confidence),
+        decision="pending",
+        reason="Awaiting reviewer decision",
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
 
     resp = interrupt({
         "kind": "approval_request",
@@ -142,14 +165,22 @@ async def node_human_approval(state):
         "diff_preview": state["pr_diff"][:2000],
     })
 
-    # TODO #2 — audit AFTER resume. Now you know the reviewer's choice
-    #           (approve / reject / edit), their feedback, and who they are
-    #           (os.environ.get("GITHUB_USER")).
+    # Audit AFTER resume — now we know reviewer's choice
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="human_approval",
+        confidence=a.confidence,
+        risk_level=risk_level_for(a.confidence),
+        reviewer_id=os.environ.get("GITHUB_USER"),
+        decision=resp.get("choice", "unknown"),
+        reason=resp.get("feedback"),
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
     return {"human_choice": resp.get("choice"), "human_feedback": resp.get("feedback")}
 
 
-def _render_comment_body(state) -> str:
-    a = state["analysis"]
+def _render_comment_body(state, analysis=None) -> str:
+    a = analysis or state["analysis"]
     lines = [f"### Automated review (confidence {a.confidence:.0%})", "", a.summary, ""]
     for c in a.comments:
         lines.append(f"- **[{c.severity}]** `{c.file}:{c.line or '?'}` — {c.body}")
@@ -162,9 +193,9 @@ def _render_comment_body(state) -> str:
     return "\n".join(lines)
 
 
-def _post(state) -> str:
+def _post(state, analysis=None) -> str:
     try:
-        post_review_comment(state["pr_url"], _render_comment_body(state))
+        post_review_comment(state["pr_url"], _render_comment_body(state, analysis))
         console.print(f"  [green]✓[/green] posted comment to {state['pr_url']}")
         return "committed"
     except Exception as e:
@@ -175,15 +206,38 @@ def _post(state) -> str:
 async def node_commit(state):
     console.print("[cyan]→ commit[/cyan]")
     t0 = time.monotonic()
-    # Two paths converge here:
-    #   1. human_approval → commit (only post if approved)
-    #   2. escalate → synthesize → commit (always post the refined review)
-    if state.get("escalation_answers") or state.get("human_choice") == "approve":
-        action = _post(state)
+    analysis = state["analysis"]
+
+    # Bonus 4: when reviewer chose "edit", re-synthesize using their feedback
+    if state.get("human_choice") == "edit" and state.get("human_feedback"):
+        console.print("  [dim]auto-edit: re-prompting LLM with reviewer feedback...[/dim]")
+        llm = get_llm().with_structured_output(PRAnalysis)
+        with console.status("[dim]LLM rewriting review...[/dim]"):
+            analysis = await llm.ainvoke([
+                {"role": "system", "content": "Rewrite the code review incorporating the reviewer's feedback. Structured output."},
+                {"role": "user", "content": (
+                    f"Original review:\n{state['analysis'].summary}\n\n"
+                    f"Reviewer feedback:\n{state['human_feedback']}\n\n"
+                    f"Diff:\n{state['pr_diff']}"
+                )},
+            ])
+        console.print(f"  [green]✓[/green] rewritten, conf={analysis.confidence:.0%}")
+
+    if state.get("escalation_answers") or state.get("human_choice") in ("approve", "edit"):
+        action = _post(state, analysis)
     else:
         console.print(f"  [yellow]·[/yellow] skipping comment (choice={state.get('human_choice')})")
         action = "rejected"
-    # TODO: emit an AuditEntry summarising what was committed (or rejected).
+
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="commit",
+        confidence=analysis.confidence,
+        risk_level=risk_level_for(analysis.confidence),
+        decision=action,
+        reason=state.get("human_feedback"),
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
     return {"final_action": action}
 
 
@@ -192,7 +246,16 @@ async def node_auto_approve(state):
     t0 = time.monotonic()
     a = state["analysis"]
     action = _post(state)
-    # TODO: emit an AuditEntry — no human was involved, decision is "auto".
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="auto_approve",
+        confidence=a.confidence,
+        risk_level=risk_level_for(a.confidence),
+        reviewer_id=None,
+        decision="auto",
+        reason="High confidence — posted directly",
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
     return {"final_action": f"auto_{action}"}
 
 
@@ -201,7 +264,16 @@ async def node_escalate(state):
     a = state["analysis"]
     questions = a.escalation_questions or ["What is the intent of this PR?"]
 
-    # TODO #1 — audit BEFORE the interrupt (reviewer hasn't answered yet).
+    # Audit BEFORE the interrupt — reviewer hasn't answered yet
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="escalate",
+        confidence=a.confidence,
+        risk_level=risk_level_for(a.confidence),
+        decision="pending",
+        reason=f"Escalating {len(questions)} question(s) to reviewer",
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
 
     answers = interrupt({
         "kind": "escalation",
@@ -213,7 +285,17 @@ async def node_escalate(state):
         "questions": questions,
     })
 
-    # TODO #2 — audit AFTER resume. You now have the answers.
+    # Audit AFTER resume — reviewer answered
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="escalate",
+        confidence=a.confidence,
+        risk_level=risk_level_for(a.confidence),
+        reviewer_id=os.environ.get("GITHUB_USER"),
+        decision="answered",
+        reason=f"Reviewer answered {len(answers)} question(s)",
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
     return {"escalation_answers": answers}
 
 
@@ -224,13 +306,19 @@ async def node_synthesize(state):
     llm = get_llm().with_structured_output(PRAnalysis)
     with console.status("[dim]LLM refining review with reviewer answers...[/dim]"):
         refined: PRAnalysis = await llm.ainvoke([
-            {"role": "system", "content": "Refine review with reviewer answers."},
-            {"role": "user", "content": f"Diff:\n{state['pr_diff']}\n\nQ&A:\n{qa}"},
+            {"role": "system", "content": "Refine review with reviewer answers. Structured output."},
+            {"role": "user", "content": f"Diff:\n{state['pr_diff']}\n\nInitial analysis:\n{state['analysis'].summary}\n\nQ&A:\n{qa}"},
         ])
     console.print(f"  [green]✓[/green] refined confidence={refined.confidence:.0%}")
-    # TODO: emit an AuditEntry — use the NEW confidence (refined.confidence),
-    #       which should be higher than the original analysis.
-    # node_commit will run next and post the refined review to the PR.
+    await audit(state, AuditEntry(
+        agent_id=AGENT_ID,
+        action="synthesize",
+        confidence=refined.confidence,
+        risk_level=risk_level_for(refined.confidence),
+        decision="pending",
+        reason=f"Refined from {state['analysis'].confidence:.0%} → {refined.confidence:.0%}",
+        execution_time_ms=int((time.monotonic() - t0) * 1000),
+    ))
     return {"analysis": refined}
 
 
@@ -268,6 +356,27 @@ def handle_interrupt(payload):
     return {q: console.input(f"Q: {q}\nA: ").strip() for q in payload["questions"]}
 
 
+async def show_history(pr_url: str, thread_id: str):
+    """Bonus 1: Time-travel — list all checkpoints for a thread."""
+    console.rule(f"[bold]Checkpoint history for {thread_id[:8]}…[/bold]")
+    async with AsyncSqliteSaver.from_conn_string(db_path()) as cp:
+        await cp.setup()
+        app = build_graph(cp)
+        cfg = {"configurable": {"thread_id": thread_id}}
+        history = [s async for s in app.aget_state_history(cfg)]
+    if not history:
+        console.print("[yellow]No checkpoints found for this thread.[/yellow]")
+        return
+    for i, snap in enumerate(history):
+        step = snap.metadata.get("step", "?")
+        next_nodes = list(snap.next) if snap.next else ["END"]
+        conf = ""
+        if snap.values.get("analysis"):
+            conf = f" conf={snap.values['analysis'].confidence:.0%}"
+        console.print(f"  [{i:02d}] step={step:>3}  next={next_nodes}{conf}")
+    console.print(f"\n[dim]Resume from this thread: --thread {thread_id}[/dim]")
+
+
 async def run(pr_url: str, thread_id: str | None):
     thread_id = thread_id or str(uuid.uuid4())
     console.rule("[bold]Exercise 4 — SQLite audit trail[/bold]")
@@ -294,8 +403,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--pr", required=True)
     p.add_argument("--thread", help="Resume an existing thread")
+    p.add_argument("--history", action="store_true", help="Show checkpoint history for a thread (Bonus 1)")
     args = p.parse_args()
-    asyncio.run(run(args.pr, args.thread))
+
+    if args.history and args.thread:
+        asyncio.run(show_history(args.pr, args.thread))
+    else:
+        asyncio.run(run(args.pr, args.thread))
 
 
 if __name__ == "__main__":

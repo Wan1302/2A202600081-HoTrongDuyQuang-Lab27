@@ -285,6 +285,98 @@ The skeleton wires up the Streamlit boilerplate (session state, page layout, top
 3. **Multi-reviewer fan-out.** Use the `Send` API to escalate the same questions to two reviewers (two threads) and wait for both.
 4. **Auto-edit.** When the human chooses `edit`, call the LLM again to rewrite the review using `human_feedback`, then commit.
 
+## Implementation
+
+All 5 exercises and Bonus 1, 2, 4 are implemented. Summary of changes:
+
+| File | What was implemented |
+|---|---|
+| `exercises/exercise_1_confidence.py` | `node_analyze` (LLM structured output), `node_route` (confidence thresholds), `build_graph` (nodes + edges) |
+| `exercises/exercise_2_hitl.py` | `node_human_approval` (`interrupt()` payload), `MemorySaver` checkpointer, `main()` resume loop |
+| `exercises/exercise_3_escalation.py` | System prompt for `escalation_questions`, `node_escalate` (`interrupt()` with questions), `node_synthesize` (re-prompt with Q&A), graph edges `escalate → synthesize → commit` |
+| `exercises/exercise_4_audit.py` | `audit()` body, 10 `AuditEntry` emissions across all nodes, **Bonus 1** (`--history` flag + `show_history()`), **Bonus 4** (auto-edit in `node_commit` when `human_choice == "edit"`) |
+| `app.py` | Full Streamlit UI: `build_graph` import, sidebar with recent sessions, `render_approval_card`, `render_escalation_card`, `run_graph` |
+| `bonus_2_calibration.py` | **Bonus 2** — new file, queries `audit_events` and prints calibration table (avg confidence per decision bucket) |
+
+**LLM:** calls OpenAI directly (`OPENAI_API_KEY`). Default model: `gpt-4o-mini`.
+
+## End-to-end run (venv)
+
+### Setup
+
+```powershell
+# 1. Install dependencies (venv must be activated)
+pip install -e .
+
+# 2. Create .env from template and fill in your keys
+cp .env.example .env
+```
+
+Required values in `.env`:
+
+```
+OPENAI_API_KEY=sk-...          # platform.openai.com/api-keys
+LLM_MODEL=gpt-4o-mini
+GITHUB_TOKEN=ghp_...           # github.com/settings/tokens/new  →  scope: public_repo
+GITHUB_USER=your-github-username   # optional — used for reviewer_id in audit trail
+```
+
+Verify GitHub token:
+
+```powershell
+$token = (Get-Content .env | Select-String "^GITHUB_TOKEN").ToString().Split("=",2)[1]
+Invoke-RestMethod -Uri "https://api.github.com/repos/VinUni-AI20k/PR-Demo" -Headers @{Authorization="Bearer $token"} | Select-Object -ExpandProperty full_name
+```
+
+### Run exercises
+
+```powershell
+# Exercise 1 — confidence routing (no HITL, no GitHub writes)
+python exercises/exercise_1_confidence.py --pr https://github.com/VinUni-AI20k/PR-Demo/pull/1
+python exercises/exercise_1_confidence.py --pr https://github.com/VinUni-AI20k/PR-Demo/pull/2
+# Expected: PR #1 → human_approval (~65%), PR #2 → escalate (<58%)
+
+# Exercise 2 — HITL interrupt (terminal asks approve/reject/edit, no GitHub writes)
+python exercises/exercise_2_hitl.py --pr https://github.com/VinUni-AI20k/PR-Demo/pull/1
+
+# Exercise 3 — escalation Q&A (terminal asks questions, no GitHub writes)
+python exercises/exercise_3_escalation.py --pr https://github.com/VinUni-AI20k/PR-Demo/pull/2
+
+# Exercise 4 — full audit trail (POSTS comment to GitHub on approve/edit/auto)
+python exercises/exercise_4_audit.py --pr https://github.com/VinUni-AI20k/PR-Demo/pull/1
+
+# Audit replay (replace <thread_id> with the value printed above)
+python -m audit.replay --thread <thread_id>
+python -m audit.replay --list
+
+# Exercise 5 — Streamlit web UI
+streamlit run app.py
+```
+
+### Run bonus exercises
+
+```powershell
+# Bonus 1 — time-travel: list all checkpoints for a thread
+python exercises/exercise_4_audit.py --pr https://github.com/VinUni-AI20k/PR-Demo/pull/1 --thread <thread_id> --history
+
+# Bonus 2 — confidence calibration (run after several sessions)
+python bonus_2_calibration.py
+
+# Bonus 4 — auto-edit: run exercise 4, choose "edit" when prompted, provide feedback
+# The agent re-prompts the LLM with your feedback and posts the rewritten review
+python exercises/exercise_4_audit.py --pr https://github.com/VinUni-AI20k/PR-Demo/pull/1
+```
+
+### Inspect SQLite database
+
+```powershell
+# Delete and reset the audit database
+Remove-Item hitl_audit.db
+
+# Inspect manually (requires sqlite3 CLI)
+sqlite3 hitl_audit.db "SELECT action, confidence, decision, reviewer_id FROM audit_events ORDER BY id;"
+```
+
 ## FAQ / gotchas
 
 **`interrupt()` raises `GraphInterrupt` instead of pausing.**

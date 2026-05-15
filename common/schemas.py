@@ -14,9 +14,9 @@ HumanChoice = Literal["approve", "reject", "edit"]
 
 
 # Confidence thresholds
-AUTO_APPROVE_THRESHOLD = 0.73   # >= 73% → no human, agent commits the comment directly
-ESCALATE_THRESHOLD = 0.58       # < 58% → escalate: agent asks the reviewer specific questions
-# 58–72% inclusive → human approval flow (reviewer clicks Approve / Reject / Edit)
+AUTO_APPROVE_THRESHOLD = 0.85   # >= 85% → no human, agent commits the comment directly
+ESCALATE_THRESHOLD = 0.60       # < 60% → escalate: agent asks the reviewer specific questions
+# 60–84% inclusive → human approval flow (reviewer clicks Approve / Reject / Edit)
 
 
 def risk_level_for(confidence: float) -> str:
